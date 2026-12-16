@@ -1,0 +1,103 @@
+name: Build F7005MV3 Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Target profile (device)"
+        required: true
+        default: "zte_f7005mv3"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-f7005mv3-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.profile }} (initramfs + sysupgrade)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install host prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config for ${{ inputs.profile }}
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
+          CONFIG_TARGET_INITRAMFS_COMPRESSION_GZIP=y
+          EOF
+          make defconfig
+          echo "=== resolved profile / initramfs options ==="
+          grep -E "DEVICE_${PROFILE}|TARGET_ROOTFS_INITRAMFS|INITRAMFS_SEPARATE" .config
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: zwrt-dl-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            zwrt-dl-${{ runner.os }}-
+
+      - name: Download sources
+        run: make download -j$(nproc) || make download -j1 V=s
+
+      - name: Build firmware
+        run: make -j$(nproc) || make -j1 V=s
+
+      - name: Collect artifacts
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -e
+          OUT=artifacts
+          mkdir -p "$OUT"
+          echo "=== built images ==="
+          ls -lh bin/targets/zte/zx279133/ || true
+          find bin/targets/zte/zx279133 -maxdepth 1 -type f \( \
+            -name '*initramfs*.itb' -o \
+            -name '*sysupgrade.bin' -o \
+            -name '*firmware.bin' -o \
+            -name '*kernel.bin' \
+          \) -exec cp -v {} "$OUT/" \;
+          sha256sum "$OUT"/* > "$OUT/SHA256SUMS"
+          test -n "$(ls -A "$OUT" | grep -v SHA256SUMS)" || { echo "no firmware artifacts"; exit 1; }
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ inputs.profile }}-${{ github.sha }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
